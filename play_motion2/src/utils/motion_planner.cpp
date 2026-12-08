@@ -658,6 +658,13 @@ ControllerStates MotionPlanner::get_controller_states() const
       continue;
     }
 
+    // Keep the response alive while iterating: result.get() may hold the
+    // last reference and would otherwise be released before the loop.
+    const auto response = result.get();
+    if (!response) {
+      continue;
+    }
+
     const std::string marker = "/controller_manager";
     const auto marker_pos = service.find(marker);
     std::string prefix =
@@ -667,7 +674,7 @@ ControllerStates MotionPlanner::get_controller_states() const
       prefix.erase(0, 1);
     }
 
-    for (auto state : result.get()->controller) {
+    for (auto state : response->controller) {
       if (!prefix.empty() && state.name.find('/') == std::string::npos) {
         state.name = prefix + "/" + state.name;
       }
