@@ -448,11 +448,21 @@ void MotionPlanner::joint_states_callback(const JointState::SharedPtr msg)
   if (!joint_states_updated_) {
     joint_states_.clear();
     for (auto i = 0u; i < msg->name.size(); ++i) {
-      joint_states_[msg->name[i]] = {msg->position[i], msg->velocity[i], msg->effort[i]};
+      // position, velocity and effort are parallel arrays but not every
+      // publisher fills all of them, so never index past the end.
+      if (i >= msg->position.size()) {
+        break;
+      }
+      const double velocity = i < msg->velocity.size() ? msg->velocity[i] : 0.0;
+      const double effort = i < msg->effort.size() ? msg->effort[i] : 0.0;
+      joint_states_[msg->name[i]] = {msg->position[i], velocity, effort};
     }
-    joint_states_updated_ = true;
+    // Only unblock waiters when a usable position was received.
+    joint_states_updated_ = !joint_states_.empty();
   }
-  joint_states_condition_.notify_one();
+  if (joint_states_updated_) {
+    joint_states_condition_.notify_one();
+  }
 }
 
 ControllerTrajectories MotionPlanner::generate_controller_trajectories(
@@ -982,11 +992,17 @@ bool MotionPlanner::needs_approach(const MotionInfo & approach_info)
 
   for (const auto & joint : approach_info.joints) {
     {
+      const auto current_it = joint_states_.find(joint);
+      if (current_it == joint_states_.end()) {
+        RCLCPP_ERROR_STREAM(
+          node_->get_logger(), "Joint '" << joint << "' not found in /joint_states topic");
+        return true;
+      }
       const auto joint_pos = std::distance(
         approach_info.joints.begin(),
         std::find(approach_info.joints.begin(), approach_info.joints.end(), joint));
       const auto goal_pos = approach_info.positions[joint_pos];
-      const auto current_pos = joint_states_[joint][0];
+      const auto current_pos = current_it->second[0];
 
       if (std::abs(current_pos - goal_pos) > joint_tolerance_) {
         return true;
