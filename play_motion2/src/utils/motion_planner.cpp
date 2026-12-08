@@ -100,8 +100,25 @@ MotionPlanner::MotionPlanner(rclcpp_lifecycle::LifecycleNode::SharedPtr node)
 #else
   const rmw_qos_profile_t qos_services = rmw_qos_profile_default;
 #endif
-  list_controllers_client_ = node_->create_client<ListControllers>(
-    "/controller_manager/list_controllers", qos_services, motion_planner_cb_group_);
+  const std::string managers_parameter = "motion_planner.controller_managers";
+  std::vector<std::string> controller_managers = {"/controller_manager"};
+  if (node_->has_parameter(managers_parameter)) {
+    controller_managers = node_->get_parameter(managers_parameter).as_string_array();
+  } else {
+    controller_managers = node_->declare_parameter(managers_parameter, controller_managers);
+  }
+
+  for (auto manager : controller_managers) {
+    while (!manager.empty() && manager.back() == '/') {
+      manager.pop_back();
+    }
+    if (manager.find("list_controllers") == std::string::npos) {
+      manager += "/list_controllers";
+    }
+    auto client = node_->create_client<ListControllers>(
+      manager, qos_services, motion_planner_cb_group_);
+    list_controllers_clients_.push_back({manager, client});
+  }
 
   move_group_node_ = rclcpp::Node::make_shared("_move_group_node", node_->get_name());
 
@@ -475,14 +492,14 @@ JointTrajectory MotionPlanner::create_trajectory(
       if (chained_state.chain_connections.empty()) {end_chain = true;}
     }
     for (const auto & interface : chained_state.claimed_interfaces) {
-      std::string joint_name = interface.substr(0, interface.find_first_of('/'));
+      std::string joint_name = interface.substr(0, interface.find_last_of('/'));
       controller_joints.insert(joint_name);
     }
   }
 
   if (controller_state.chain_connections.empty()) {
     for (const auto & interface : controller_state.claimed_interfaces) {
-      std::string joint_name = interface.substr(0, interface.find_first_of('/'));
+      std::string joint_name = interface.substr(0, interface.find_last_of('/'));
       controller_joints.insert(joint_name);
     }
   }
@@ -602,34 +619,53 @@ bool MotionPlanner::update_controller_states_cache()
 
 ControllerStates MotionPlanner::get_controller_states() const
 {
-  if (!list_controllers_client_->wait_for_service(1s)) {
-    if (!rclcpp::ok()) {
-      RCLCPP_ERROR(node_->get_logger(), "rclcpp interrupted while waiting for the service.");
-    } else {
-      RCLCPP_ERROR_STREAM(
+  ControllerStates all_states;
+
+  for (const auto & [service, client] : list_controllers_clients_) {
+    if (!client || !client->wait_for_service(1s)) {
+      RCLCPP_DEBUG_STREAM(
         node_->get_logger(),
-        "Service " << list_controllers_client_->get_service_name() << " not available.");
+        "Controller manager service " << service << " not available; skipping");
+      continue;
     }
-    return ControllerStates();
+
+    auto request = std::make_shared<ListControllers::Request>();
+    auto result = client->async_send_request(request);
+
+    std::future_status status;
+    auto start_t = node_->now();
+    do {
+      status = result.wait_for(0.1s);
+      if (node_->now() - start_t > kTimeout) {
+        RCLCPP_WARN_STREAM(
+          node_->get_logger(),
+          "Timeout while waiting for " << service << " result");
+        break;
+      }
+    } while (status != std::future_status::ready);
+
+    if (status != std::future_status::ready) {
+      continue;
+    }
+
+    const std::string marker = "/controller_manager";
+    const auto marker_pos = service.find(marker);
+    std::string prefix =
+      marker_pos == 0 || marker_pos == std::string::npos ?
+      "" : service.substr(0, marker_pos);
+    if (!prefix.empty() && prefix.front() == '/') {
+      prefix.erase(0, 1);
+    }
+
+    for (auto state : result.get()->controller) {
+      if (!prefix.empty() && state.name.find('/') == std::string::npos) {
+        state.name = prefix + "/" + state.name;
+      }
+      all_states.push_back(state);
+    }
   }
 
-  auto list_controllers_request = std::make_shared<ListControllers::Request>();
-  auto result = list_controllers_client_->async_send_request(list_controllers_request);
-
-  std::future_status status;
-  auto start_t = node_->now();
-  do {
-    status = result.wait_for(0.1s);
-    if (node_->now() - start_t > kTimeout) {
-      RCLCPP_ERROR_STREAM(
-        node_->get_logger(),
-        "Timeout while waiting for " << list_controllers_client_->get_service_name() <<
-          " result");
-      return ControllerStates();
-    }
-  } while(status != std::future_status::ready);
-
-  return result.get()->controller;
+  return all_states;
 }
 
 ControllerStates MotionPlanner::filter_controller_states(

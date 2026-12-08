@@ -158,7 +158,8 @@ private:
   std::condition_variable joint_states_condition_;
 
   rclcpp::CallbackGroup::SharedPtr motion_planner_cb_group_;
-  rclcpp::Client<ListControllers>::SharedPtr list_controllers_client_;
+  std::vector<std::pair<std::string, rclcpp::Client<ListControllers>::SharedPtr>>
+  list_controllers_clients_;
 
   std::map<std::string, rclcpp_action::Client<FollowJointTrajectory>::SharedPtr> action_clients_;
 
