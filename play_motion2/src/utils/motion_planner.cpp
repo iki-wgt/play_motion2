@@ -301,7 +301,8 @@ Result MotionPlanner::perform_motion(
   const JointTrajectory & planned_approach)
 {
   // Generate controller trajectories and save the final motion time
-  const auto ctrl_trajectories = generate_controller_trajectories(info, planned_approach);
+  auto ctrl_trajectories = generate_controller_trajectories(info, planned_approach);
+  unwrap_trajectories(ctrl_trajectories);
   const auto final_motion_time = rclcpp::Duration(
     ctrl_trajectories.begin()->second.points.back().time_from_start).seconds();
 
@@ -609,6 +610,47 @@ JointTrajectory MotionPlanner::create_trajectory(
 
   jt.header.stamp = node_->now();
   return jt;
+}
+
+void MotionPlanner::unwrap_trajectories(ControllerTrajectories & trajectories)
+{
+  std::unique_lock<std::mutex> lock(joint_states_mutex_);
+  for (auto & entry : trajectories) {
+    auto & trajectory = entry.second;
+    if (trajectory.points.empty()) {
+      continue;
+    }
+    for (size_t joint = 0; joint < trajectory.joint_names.size(); ++joint) {
+      const auto state_it = joint_states_.find(trajectory.joint_names[joint]);
+      if (state_it == joint_states_.end() || state_it->second.empty()) {
+        continue;
+      }
+      const double current = state_it->second[0];
+      const double first = trajectory.points.front().positions[joint];
+      const double difference = current - first;
+      if (std::abs(difference) <= M_PI) {
+        continue;
+      }
+
+      // Only shift when the first planned point is the same physical angle as
+      // the current state, i.e. it differs by a whole number of turns. The
+      // plan starts at the current state, so the remaining error is numerical;
+      // keep the tolerance small enough that a genuine large move is never
+      // mistaken for a wrap.
+      const double offset = std::round(difference / (2.0 * M_PI)) * 2.0 * M_PI;
+      if (std::abs(difference - offset) > 0.05) {
+        continue;
+      }
+
+      RCLCPP_INFO_STREAM(
+        node_->get_logger(),
+        "Aligning joint '" << trajectory.joint_names[joint] <<
+          "' to the current branch (offset " << offset << " rad)");
+      for (auto & point : trajectory.points) {
+        point.positions[joint] += offset;
+      }
+    }
+  }
 }
 
 bool MotionPlanner::update_controller_states_cache()

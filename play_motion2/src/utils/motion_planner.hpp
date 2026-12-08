@@ -89,6 +89,8 @@ private:
     const MotionInfo & info,
     const JointTrajectory & planned_approach) const;
 
+  void unwrap_trajectories(ControllerTrajectories & trajectories);
+
   JointTrajectory create_trajectory(
     const ControllerState & controller_state,
     const MotionInfo & info,
